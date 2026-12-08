@@ -19,6 +19,8 @@
 #                      validation or upload; `xtool install xtool/<App>.app`
 #                      signs and installs. With TEAMID, the team-prefix
 #                      placeholders are filled first (tools/fill-team-prefix.py).
+#   ship.sh --unsigned-ipa
+#                      build a device app and package it without signing.
 #   ship.sh --simulator
 #                      the same app layout as --device, built for the iOS Simulator
 #                      (arm64-apple-ios-simulator); install it into a booted simulator.
@@ -46,9 +48,9 @@ ACTOOL="${ACTOOL:-$darwin_sdk/Developer/Platforms/iPhoneOS.platform/Developer/us
 PATH="$(dirname "$(readlink -f "$(command -v swift)")"):$HOME/.local/bin:$PATH"
 export PATH
 
-upload=0; device=0; dev_flag=0; simulator=0; xcarchive=0; xcarchive_out=; team=
+upload=0; device=0; dev_flag=0; simulator=0; unsigned_ipa=0; xcarchive=0; xcarchive_out=; team=
 usage() {
-  echo "usage: ship.sh [--upload] [--xcarchive [PATH]] | [--device [TEAMID]] | [--simulator]" >&2
+  echo "usage: ship.sh [--upload] [--xcarchive [PATH]] | [--device [TEAMID]] | [--unsigned-ipa] | [--simulator]" >&2
   exit 2
 }
 while [ $# -gt 0 ]; do
@@ -64,6 +66,7 @@ while [ $# -gt 0 ]; do
     --device)
       device=1; dev_flag=1; shift
       if [ $# -gt 0 ] && [[ "$1" != -* ]]; then team=$1; shift; fi ;;
+    --unsigned-ipa) device=1; unsigned_ipa=1; shift ;;
     --simulator) device=1; simulator=1; shift ;;
     *) usage ;;
   esac
@@ -71,7 +74,8 @@ done
 if [ "$device" = 1 ] && { [ "$upload" = 1 ] || [ "$xcarchive" = 1 ]; }; then
   usage
 fi
-if [ "$dev_flag" = 1 ] && [ "$simulator" = 1 ]; then
+if { [ "$dev_flag" = 1 ] && [ "$simulator" = 1 ]; } ||
+   { [ "$unsigned_ipa" = 1 ] && { [ "$simulator" = 1 ] || [ "$dev_flag" = 1 ]; }; }; then
   usage
 fi
 case "${TRIPLE:-}" in
@@ -189,7 +193,16 @@ PYEOF
     # gets the same fix here. The device path skips asc.py validate, not this.
     "$PY" "$ASC" stamp-sdk "$app"
     echo "device app ready: $app"
-    echo "install with: xtool install $PWD/$app"
+    if [ "$unsigned_ipa" = 1 ]; then
+      ipa="$PWD/${app%.app}-unsigned.ipa"
+      mkdir "$stage/Payload"
+      cp -a "$app" "$stage/Payload/"
+      (cd "$stage" && zip -qry unsigned.ipa Payload)
+      mv -f "$stage/unsigned.ipa" "$ipa"
+      echo "unsigned IPA ready: $ipa"
+    else
+      echo "install with: xtool install $PWD/$app"
+    fi
   fi
   exit 0
 fi

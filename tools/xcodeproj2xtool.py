@@ -4,7 +4,7 @@
     xcodeproj2xtool.py <path/to/App.xcodeproj> [--target NAME] [--out DIR]
                        [--configuration NAME]
 
-Reads project.pbxproj (OpenStep plist, small stdlib parser) plus the target's
+Reads project.pbxproj (OpenStep plist) or project.xcproj (JSON), plus the target's
 xcconfig files, and writes an adapter directory (default <project root>/omarchy-xtool):
 
     Package.swift        SwiftPM manifest for the one iOS application target
@@ -37,6 +37,8 @@ import sys
 import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
+
+from xcproj_format import read_xcproj
 
 # ---------------------------------------------------------------- pbxproj parser
 
@@ -521,13 +523,21 @@ class Generator:
                  configuration="Release"):
         self.proj_path = proj_path
         self.proj_dir = os.path.dirname(os.path.abspath(proj_path))
-        self.data = parse_pbxproj(os.path.join(proj_path, "project.pbxproj"))
-        self.objs = self.data["objects"]
+        legacy_path = os.path.join(proj_path, "project.pbxproj")
         self.warnings = []
+        self.modern_project = not os.path.isfile(legacy_path)
+        if not self.modern_project:
+            self.data = parse_pbxproj(legacy_path)
+        else:
+            self.data, warnings = read_xcproj(os.path.join(proj_path, "project.xcproj"))
+            for warning in warnings:
+                self.warn(warning)
+        self.objs = self.data["objects"]
         # Icon Composer .icon assets seen in the target's resources; handed to
         # ship.sh through the adapter-root symlink + xtool.env, not compiled by
         # the in-build actool pass.
         self.icon_assets = 0
+        self.native_libraries = {}
         # Alternate app icon names (ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES).
         self.alternate_icon_names = []
         # Embedded extension name -> its ASSETCATALOG_COMPILER_APPICON_NAME.
@@ -797,10 +807,13 @@ class Generator:
                         # expand: a single .copy dir would still hand the
                         # ibtool probe a storyboard it can never compile
                         classify(p, r)
+                    elif os.path.realpath(p) in self.native_libraries:
+                        excludes.append(r)
                     elif os.path.splitext(name)[1].lower() in PROCESSABLE:
                         resources.append((".process", r))
                     else:
-                        resources.append((dir_resource_kind(p), r))
+                        kind = ".process" if self.modern_project else dir_resource_kind(p)
+                        resources.append((kind, r))
                 elif name.endswith(".swift"):
                     n_swift[0] += 1
                 else:
@@ -2099,6 +2112,27 @@ class Generator:
         cl = self.objs.get(cfg_list_id) or {}
         return [self.objs[c].get("name") for c in cl.get("buildConfigurations", [])]
 
+    def plan_native_libraries(self, layers):
+        """Map project-local module maps with a bundled static archive."""
+        raw = self.setting(layers, "LIBRARY_SEARCH_PATHS") or []
+        paths = shlex.split(raw) if isinstance(raw, str) else raw
+        for path in paths:
+            if not path.startswith("$(PROJECT_DIR)/"):
+                continue
+            directory = os.path.realpath(os.path.join(
+                self.proj_dir, path.removeprefix("$(PROJECT_DIR)/")))
+            module_map = os.path.join(directory, "module.modulemap")
+            if not os.path.isfile(module_map):
+                continue
+            with open(module_map, encoding="utf-8") as stream:
+                module = re.search(r"(?m)^\s*module\s+([A-Za-z_][A-Za-z_0-9]*)", stream.read())
+            archives = sorted(f for f in os.listdir(directory)
+                              if f.startswith("lib") and f.endswith(".a"))
+            if not module or len(archives) != 1:
+                self.warn(f"expected one named module and one static archive in {directory}")
+                continue
+            self.native_libraries[directory] = (module[1], archives[0])
+
     def run(self):
         target_id, self.target = self.pick_target()
         names = self.configuration_names(self.target.get("buildConfigurationList"))
@@ -2117,6 +2151,8 @@ class Generator:
             raise SystemExit(f"error: {self.out_dir} already holds an adapter; "
                              "pass --out to write elsewhere")
 
+        if self.modern_project:
+            self.plan_native_libraries(layers)
         symlink_count = 0
         symlinks, excludes, resources, swift_rels = self.plan_target_files(
             target_id, target)
@@ -2127,6 +2163,10 @@ class Generator:
         os.makedirs(os.path.join(self.out_dir, "Sources", name), exist_ok=True)
         self._materialize(name, symlinks)
         symlink_count += len(symlinks)
+        for directory, (module, _) in self.native_libraries.items():
+            link = os.path.join(self.out_dir, "Native", module)
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(os.path.relpath(directory, os.path.dirname(link)), link)
         app_info, _ = self.target_infoplan(layers, name, dev_region, extension=False)
         app_info_path = self._write_bundle_plist(name, app_info, extension=False)
         ent = self.setting(layers, "CODE_SIGN_ENTITLEMENTS")
@@ -2167,6 +2207,11 @@ class Generator:
         self._write_xtool_env(layers, icon)
         for w in self.warnings:
             print(w, file=sys.stderr)
+        if self.modern_project:
+            lockfile = os.path.join(self.proj_path, "project.xcworkspace",
+                                    "xcshareddata", "swiftpm", "Package.resolved")
+            if os.path.isfile(lockfile):
+                shutil.copyfile(lockfile, os.path.join(self.out_dir, "Package.resolved"))
         self._write_bsp()
         print(f"wrote {self.out_dir} (Package.swift, xtool.yml, xtool.env, "
               f"{symlink_count} symlinks under Sources/, "
@@ -2249,10 +2294,11 @@ class Generator:
         return len(seen)
 
     def target_block(self, tname, deps, excludes, resources, swift,
-                     executable=False):
+                     executable=False, native=()):
         prod_lines = "\n".join(
             f"                .product(name: {sw_sy(n)}, package: {sw_sy(pk)}),"
             for n, pk in deps)
+        prod_lines += "".join(f"\n                {sw_sy(module)}," for _, (module, _) in native)
         kind = ".executableTarget" if executable else ".target"
         txt = f"""        {kind}(
             name: {sw_sy(tname)},
@@ -2268,7 +2314,14 @@ class Generator:
             txt += f"            resources: [\n{rs}\n            ],\n"
         if swift:
             ss = ", ".join(swift)
-            txt += f"            swiftSettings: [{ss}]\n"
+            txt += f"            swiftSettings: [{ss}],\n"
+        if native:
+            flags = [os.path.join(directory, archive)
+                     for directory, (_, archive) in native]
+            # xtool links with -all_load. Load only referenced members to avoid
+            # pulling compiler runtime implementations out of Rust archives.
+            flags += ["-Xlinker", "-noall_load"]
+            txt += f"            linkerSettings: [.unsafeFlags({json.dumps(flags)})]\n"
         return txt + "        ),\n"
 
     def write_asset_symbol_extensions(self, name, layers, resources):
@@ -2314,7 +2367,10 @@ class Generator:
                  for e in extensions]
         libs_txt = ",\n".join(libs)
         blocks = self.target_block(name, products, excludes, resources, swift,
-                                   executable=self.platform == "macos")
+                                   executable=self.platform == "macos",
+                                   native=self.native_libraries.items())
+        for module, _ in self.native_libraries.values():
+            blocks += f"        .systemLibrary(name: {sw_sy(module)}, path: {sw_sy('Native/' + module)}),\n"
         for e in extensions:
             blocks += self.target_block(e["name"], e["products"], e["excludes"],
                                         e["resources"], e["swift"])
@@ -3490,7 +3546,8 @@ def main():
     if not args.project:
         ap.error("project path required (or --self-test)")
     if not args.project.endswith(".xcodeproj") or \
-            not os.path.isfile(os.path.join(args.project, "project.pbxproj")):
+            not any(os.path.isfile(os.path.join(args.project, filename))
+                    for filename in ("project.pbxproj", "project.xcproj")):
         ap.error(f"{args.project} is not an .xcodeproj directory")
     Generator(args.project, args.target, args.out, args.bundle_id,
               args.configuration).run()

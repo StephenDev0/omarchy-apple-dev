@@ -60,6 +60,19 @@ The generator writes the xtool adapter next to the project. It prints one
 Linux `ibtool` compiles ship as normal resources; the rest are excluded with
 a warning that names them. Read those lines before you continue.
 
+The converter also accepts Xcode projects with a JSON `project.xcproj` file.
+It converts Swift app targets, synchronized source folders, and Swift package
+products. It reports unsupported target types and build phases during conversion.
+
+From the generated adapter, package an unsigned device IPA:
+
+```bash
+/path/to/omarchy-apple-dev/ship.sh --unsigned-ipa
+```
+
+The IPA is written to `xtool/<App>-unsigned.ipa`. Set `CONFIGURATION=debug`
+to package a debug build. Sign the IPA before installing it on an iPhone.
+
 To edit the code, open the folder of the `.xcodeproj` (or `omarchy-xtool`) in
 any editor with SourceKit-LSP, for example VS Code with the Swift extension or
 Neovim. The generator writes `.bsp/xtool.json` next to the project, and

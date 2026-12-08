@@ -18,6 +18,40 @@ class SelfTestGate(unittest.TestCase):
         self.assertIn("self-test passed", r.stdout)
 
 
+class ModernProject(unittest.TestCase):
+    def test_synced_catalog_with_explicit_membership_keeps_source_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "Demo.xcodeproj"
+            project.mkdir()
+            source = root / "App"
+            source.mkdir()
+            (source / "Main.swift").write_text("import SwiftUI")
+            (source / "Localizable.xcstrings").write_text("{}")
+            (project / "project.xcproj").write_text("""{
+                "configurations": ["Debug",],
+                "files": [
+                    {"path": "App/Localizable.xcstrings", "target-membership": ["Demo/resources"]},
+                    {"kind": "folder", "path": "App", "target-membership": ["Demo"]},
+                ],
+                "targets": [{
+                    "name": "Demo",
+                    "product-type": "application",
+                    "build-settings": {
+                        "PRODUCT_BUNDLE_IDENTIFIER": "com.example.demo",
+                        "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "EXAMPLE",
+                        "SWIFT_VERSION": "5.0", // a trailing comma before a comment
+                    },
+                }],
+            }""")
+            out = root / "adapter"
+            xt.Generator(str(project), out_dir=str(out), configuration="Debug").run()
+            self.assertTrue((out / "Sources/Demo/App/Main.swift").is_file())
+            manifest = (out / "Package.swift").read_text()
+            self.assertEqual(manifest.count('.process("App/Localizable.xcstrings")'), 1)
+            self.assertIn('.define("EXAMPLE")', manifest)
+
+
 class Helpers(unittest.TestCase):
     def test_c99_identifier(self):
         self.assertEqual(xt.c99_identifier("My-App"), "My_App")
