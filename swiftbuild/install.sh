@@ -66,6 +66,11 @@ if [ -n "$bundle" ] && [ -d "$bundle/Developer" ]; then
   # `xcode-select -p` for Xcode look for usr/bin/xcodebuild there
   mkdir -p "$bundle/Developer/usr/bin"
   for t in xcodebuild xcode-select; do ln -sfn "$(dirname "$here")/linux-bin/$t" "$bundle/Developer/usr/bin/$t"; done
+  ln -sfn "$(dirname "$here")/tools/metal" "$bundle/Developer/usr/bin/metal"
+  ln -sfn metal "$bundle/Developer/usr/bin/metallib"
+  mkdir -p "$here/bin"
+  ln -sfn "../../tools/metal" "$here/bin/metal"
+  ln -sfn metal "$here/bin/metallib"
   if [ ! -e "$tc/usr/lib/swift/clang" ]; then
     clangv=$(ls -d "$tc"/usr/lib/clang/[0-9]* 2>/dev/null | sort -V | head -n1 || true)
     [ -n "$clangv" ] && ln -s "../clang/$(basename "$clangv")" "$tc/usr/lib/swift/clang"
@@ -102,7 +107,10 @@ if [ -n "$bundle" ] && [ -d "$bundle/Developer/Platforms" ]; then
       [ ! -f "$pbin/ibmac.py" ] || install -m644 "$here/../tools/ibmac.py" "$pbin/"
     fi
     ln -sfn "$root/current/sweetpad" "$pbin/sweetpad"
+    install -m755 "$here/../tools/metal" "$pbin/metal"
+    ln -sfn metal "$pbin/metallib"
   done
+  "$here/../tools/metal-shim/build.sh" "$bundle"
 fi
 SWEETPAD_DARWIN_SDK=${bundle:-} "$dest/sweetpad" doctor 2>&1 | grep -E '^\[(ok|fail)\] (Swift Build|Darwin SDK|arm64-apple-ios)' || true
 echo "swiftbuild: $dest (linux-bin/xcodebuild uses it)"

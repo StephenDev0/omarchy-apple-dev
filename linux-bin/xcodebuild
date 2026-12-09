@@ -28,6 +28,7 @@ What differs from the Mac:
 """
 import atexit
 import glob
+import hashlib
 import json
 import os
 import plistlib
@@ -536,6 +537,136 @@ def plan_extras(a, xctestrun):
         plistlib.dump(d, f)
 
 
+SDK_PLATFORM_DIR = {
+    "iphoneos": "iPhoneOS",
+    "iphonesimulator": "iPhoneSimulator",
+    "macosx": "MacOSX",
+    "appletvos": "AppleTVOS",
+    "appletvsimulator": "AppleTVSimulator",
+    "xros": "XROS",
+    "xrsimulator": "XRSimulator",
+}
+
+_PRUNE_DIRS = {".git", ".build", "DerivedData", "build", "node_modules", "Pods", "SourcePackages", ".swiftpm"}
+
+
+def _project_root(a):
+    _, path = container(a)
+    if path:
+        return os.path.dirname(os.path.abspath(path))
+    return os.getcwd()
+
+
+def _walk_project(root):
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _PRUNE_DIRS and not d.endswith(".xcarchive")]
+        yield cur, dirs, files
+
+
+def project_has_metal_sources(a):
+    for _, _, files in _walk_project(_project_root(a)):
+        if any(f.endswith(".metal") for f in files):
+            return True
+    return False
+
+
+def metal_shim_lib(a):
+    plat = SDK_PLATFORM_DIR.get(sdk_of(a))
+    if not plat:
+        return None
+    p = os.path.join(sdk_bundle(), "Developer", "Platforms", f"{plat}.platform", "Developer", "usr", "lib", "libOmarchyMetalShim.a")
+    return p if os.path.isfile(p) else None
+
+
+def project_needs_actool_wrapper(a):
+    for cur, dirs, _ in _walk_project(_project_root(a)):
+        for d in dirs:
+            if d.endswith(".icon"):
+                j = os.path.join(cur, d, "icon.json")
+                try:
+                    if os.path.isfile(j) and "image-name-specializations" in open(j, encoding="utf-8", errors="ignore").read():
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+def case_compat_dir(a):
+    root = _project_root(a)
+    tag = hashlib.sha1(root.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(build_env()["TMPDIR"], f"omarchy-case-compat-{tag}")
+
+
+def populate_case_compat(a, missing=None):
+    """Build case-insensitive framework-header symlinks (e.g. openssl -> OpenSSL.framework/Headers) on Linux."""
+    roots = []
+    for opt in ("-derivedDataPath", "-clonedSourcePackagesDirPath"):
+        if a.opts.get(opt) and os.path.isdir(a.opts[opt]):
+            roots.append(a.opts[opt])
+    for default_dd in (
+        os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "sweetpad", "DerivedData"),
+        os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "sweetpad", "DerivedData"),
+        os.path.expanduser("~/Library/Developer/Xcode/DerivedData"),
+    ):
+        if os.path.isdir(default_dd):
+            roots.append(default_dd)
+    roots.append(_project_root(a))
+
+    frameworks = {}  # lower_name -> (orig_name, headers_dir)
+    for r in roots:
+        for cur, dirs, _ in os.walk(r):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for d in list(dirs):
+                if d.endswith(".framework"):
+                    hdrs = os.path.join(cur, d, "Headers")
+                    if os.path.isdir(hdrs):
+                        name = d[:-len(".framework")]
+                        # Prefer Build/Products over raw xcframework slices when both exist
+                        key = name.lower()
+                        if key not in frameworks or "Build/Products" in hdrs:
+                            frameworks[key] = (name, hdrs)
+                    dirs.remove(d)
+
+    cdir = case_compat_dir(a)
+    linked = []
+    if missing:
+        for inc_dir, inc_hdr in missing:
+            hit = frameworks.get(inc_dir.lower())
+            if not hit:
+                continue
+            orig_name, hdrs = hit
+            if os.path.exists(os.path.join(hdrs, inc_hdr)):
+                os.makedirs(cdir, exist_ok=True)
+                dst = os.path.join(cdir, inc_dir)
+                if not os.path.islink(dst) or os.readlink(dst) != hdrs:
+                    if os.path.lexists(dst):
+                        os.unlink(dst)
+                    os.symlink(hdrs, dst)
+                linked.append(f"{inc_dir} -> {orig_name}.framework/Headers")
+    else:
+        for key, (orig_name, hdrs) in frameworks.items():
+            if orig_name != key:
+                os.makedirs(cdir, exist_ok=True)
+                dst = os.path.join(cdir, key)
+                if not os.path.islink(dst) or os.readlink(dst) != hdrs:
+                    if os.path.lexists(dst):
+                        os.unlink(dst)
+                    os.symlink(hdrs, dst)
+                linked.append(f"{key} -> {orig_name}.framework/Headers")
+    return linked
+
+
+def _merge_flag_setting(out, key, addition):
+    prefix = key + "="
+    for idx, item in enumerate(out):
+        if item.startswith(prefix):
+            val = item[len(prefix):]
+            if addition not in val:
+                out[idx] = f"{prefix}{val} {addition}".strip()
+            return
+    out.append(f"{prefix}$(inherited) {addition}")
+
+
 def passthrough_settings(a):
     out = list(a.settings)
     # code coverage, as Xcode builds for it: instrumented Swift / C code (Swift Build's CLANG_COVERAGE_MAPPING)
@@ -550,6 +681,21 @@ def passthrough_settings(a):
     oam = os.path.join(sdk_bundle(), "OpenAppleMacrosServer")
     if os.access(oam, os.X_OK) and not any(x.startswith("OTHER_SWIFT_FLAGS=") for x in out):
         out.append(f"OTHER_SWIFT_FLAGS=-load-plugin-executable {oam}#SwiftUIMacros $(inherited)")
+    # Linux Metal stand-in runtime shim: links libOmarchyMetalShim.a when the project compiles .metal shaders on Linux
+    if not os.environ.get("OMARCHY_METAL_BIN") and project_has_metal_sources(a):
+        shim = metal_shim_lib(a)
+        if shim:
+            _merge_flag_setting(out, "OTHER_LDFLAGS", f"-Wl,-force_load,{shim} -framework Metal -framework Foundation")
+    # Icon Composer .icon files using image-name-specializations: route through tools/actool-shim/actool
+    if not any(x.startswith("ASSETCATALOG_EXEC=") for x in out) and project_needs_actool_wrapper(a):
+        wrapper = os.path.join(FORK, "tools", "actool-shim", "actool")
+        if os.access(wrapper, os.X_OK):
+            out.append(f"ASSETCATALOG_EXEC={wrapper}")
+    # Case-insensitive framework header compatibility on Linux (e.g. #include <openssl/cms.h> -> OpenSSL.framework)
+    cdir = case_compat_dir(a)
+    populate_case_compat(a)
+    if os.path.isdir(cdir) and os.listdir(cdir):
+        _merge_flag_setting(out, "OTHER_CFLAGS", f"-I{cdir}")
     # Xcode's previews engine (XOJIT): Swift Build then builds a Debug app's code into <Name>.debug.dylib loaded by a
     # stub executable, as Xcode 27 does; sweetpad asks for the older dynamic-replacement previews (ENABLE_PREVIEWS),
     # which leave the app in one binary. Swift Build turns both off for optimized builds and archives.
@@ -751,6 +897,18 @@ def build_with_retries(cmd, a, before=None):
             if have:
                 extra.remove(have)
             more.append((have or "OTHER_SWIFT_FLAGS=$(inherited)") + " " + " ".join(maps))
+        # Case-insensitive framework header lookup on Linux (e.g. #include <openssl/cms.h> vs OpenSSL.framework)
+        missing_hdrs = sorted(set(re.findall(r"error:\s*'([A-Za-z0-9_.-]+)/([^']+)'\s+file not found", diags)))
+        if missing_hdrs:
+            linked = populate_case_compat(a, missing_hdrs)
+            cdir = case_compat_dir(a)
+            flag = f"-I{cdir}"
+            have_cf = next((x for x in extra if x.startswith("OTHER_CFLAGS=")), "") or next((x for x in a.settings if x.startswith("OTHER_CFLAGS=")), "")
+            if linked and flag not in have_cf:
+                say("case-insensitive framework header shim on Linux: " + ", ".join(linked))
+                for old in [x for x in extra if x.startswith("OTHER_CFLAGS=")]:
+                    extra.remove(old)
+                more.append((have_cf or "OTHER_CFLAGS=$(inherited)") + " " + flag)
         if not more:
             return False, data
         extra += more

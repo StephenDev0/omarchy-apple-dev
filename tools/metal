@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Linux stand-in for Apple's `metal` (and `metallib`) shader compiler/linker.
+
+Apple's offline Metal compiler is proprietary and macOS-only. On Linux:
+  - If OMARCHY_METAL_BIN is set, delegates directly to that binary (for example
+    a Wine wrapper around Apple's Windows Metal Developer Tools).
+  - Otherwise, compile mode (`-c`) resolves local #include "..." headers, writes
+    Makefile dependency files (-MF) and minimal serialized diagnostics (-serialize-diagnostics),
+    and packages the MSL source + compile options into an OMSL-AIR `.air` file.
+  - Link mode (without `-c`, or invoked as `metallib`) combines `.air` units into
+    an OMSL `.metallib` container. Paired with libOmarchyMetalShim.a linked into
+    the app, Apple's on-device Metal compiler (`newLibraryWithSource:options:error:`)
+    compiles the shaders natively on the iPhone/Mac GPU at runtime.
+"""
+import json
+import os
+import re
+import struct
+import sys
+
+AIR_MAGIC = b"OMSL-AIR\n"
+LIB_MAGIC = b"OMSL"
+LIB_VERSION = 1
+
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"\s*(?://.*)?$')
+PRAGMA_ONCE_RE = re.compile(r'^\s*#\s*pragma\s+once\b')
+METAL_STDLIB_RE = re.compile(r'^\s*#\s*include\s*<metal_stdlib>\s*$')
+USING_METAL_RE = re.compile(r'^\s*using\s+namespace\s+metal\s*;\s*$')
+
+# Minimal valid empty Clang serialized diagnostics bitstream (magic "DIAG" + empty BLOCKINFO)
+EMPTY_DIA = b"DIAG\x00\x00\x00\x00"
+
+METAL_STD_ORDER = [
+    "1.0", "1.1", "1.2",
+    "2.0", "2.1", "2.2", "2.3", "2.4",
+    "3.0", "3.1", "3.2",
+    "4.0", "4.1",
+]
+
+
+def std_rank(std):
+    if not std:
+        return -1
+    m = re.search(r'(\d+\.\d+)', std)
+    if not m:
+        return -1
+    ver = m.group(1)
+    try:
+        return METAL_STD_ORDER.index(ver)
+    except ValueError:
+        return -1
+
+
+def parse_define(raw):
+    if "=" in raw:
+        k, v = raw.split("=", 1)
+        return k.strip(), v
+    return raw.strip(), "1"
+
+
+def resolve_include(inc, current_dir, include_dirs):
+    cand = os.path.join(current_dir, inc)
+    if os.path.isfile(cand):
+        return os.path.realpath(cand)
+    for d in include_dirs:
+        cand = os.path.join(d, inc)
+        if os.path.isfile(cand):
+            return os.path.realpath(cand)
+    return None
+
+
+def preprocess_includes(path, include_dirs, seen_once, deps, depth=0):
+    if depth > 64:
+        sys.stderr.write(f"metal: error: #include nested too deeply at {path}\n")
+        sys.exit(1)
+    real = os.path.realpath(path)
+    if real in seen_once:
+        return ""
+    deps.append(path)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError as e:
+        sys.stderr.write(f"metal: error: cannot read {path}: {e}\n")
+        sys.exit(1)
+
+    has_pragma_once = any(PRAGMA_ONCE_RE.match(l) for l in lines)
+    if has_pragma_once:
+        seen_once.add(real)
+
+    cur_dir = os.path.dirname(real)
+    out = [f'#line 1 "{os.path.basename(path)}"\n']
+    for lineno, line in enumerate(lines, 1):
+        if PRAGMA_ONCE_RE.match(line):
+            out.append("\n")
+            continue
+        m = INCLUDE_RE.match(line)
+        if m:
+            inc_name = m.group(1)
+            inc_path = resolve_include(inc_name, cur_dir, include_dirs)
+            if inc_path is not None:
+                out.append(preprocess_includes(inc_path, include_dirs, seen_once, deps, depth + 1))
+                out.append(f'#line {lineno + 1} "{os.path.basename(path)}"\n')
+                continue
+        out.append(line)
+    return "".join(out)
+
+
+def write_depfile(mf_path, target, deps):
+    if not mf_path:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(mf_path)), exist_ok=True)
+    escaped = [d.replace("\\", "\\\\").replace(" ", "\\ ") for d in dict.fromkeys(deps)]
+    with open(mf_path, "w", encoding="utf-8") as f:
+        f.write(f"{target}: {' '.join(escaped)}\n")
+
+
+def parse_args(argv):
+    prog = os.path.basename(argv[0])
+    is_metallib = prog == "metallib"
+    opts = {
+        "compile": False,
+        "output": None,
+        "target": "",
+        "std": "",
+        "math_mode": "fast",
+        "fp32_functions": "fast",
+        "defines": {},
+        "include_dirs": [],
+        "dep_file": None,
+        "dep_target": "dependencies",
+        "dia_file": None,
+        "inputs": [],
+        "is_metallib": is_metallib,
+    }
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--version", "-v"):
+            print("omarchy-apple-dev Linux metal stand-in (OMSL runtime-compiled Metal)")
+            sys.exit(0)
+        elif arg == "-c":
+            opts["compile"] = True
+        elif arg == "-o":
+            i += 1
+            opts["output"] = argv[i]
+        elif arg.startswith("-o") and len(arg) > 2:
+            opts["output"] = arg[2:]
+        elif arg == "-target":
+            i += 1
+            opts["target"] = argv[i]
+        elif arg.startswith("-std="):
+            opts["std"] = arg.split("=", 1)[1]
+        elif arg.startswith("-fmetal-math-mode="):
+            opts["math_mode"] = arg.split("=", 1)[1]
+        elif arg.startswith("-fmetal-math-fp32-functions="):
+            opts["fp32_functions"] = arg.split("=", 1)[1]
+        elif arg == "-ffast-math":
+            opts["math_mode"] = "fast"
+        elif arg == "-fno-fast-math":
+            opts["math_mode"] = "safe"
+        elif arg == "-I":
+            i += 1
+            opts["include_dirs"].append(argv[i])
+        elif arg.startswith("-I") and len(arg) > 2:
+            opts["include_dirs"].append(arg[2:])
+        elif arg == "-D":
+            i += 1
+            k, v = parse_define(argv[i])
+            opts["defines"][k] = v
+        elif arg.startswith("-D") and len(arg) > 2:
+            k, v = parse_define(arg[2:])
+            opts["defines"][k] = v
+        elif arg == "-MF":
+            i += 1
+            opts["dep_file"] = argv[i]
+        elif arg == "-MT":
+            i += 1
+            opts["dep_target"] = argv[i]
+        elif arg == "-serialize-diagnostics":
+            i += 1
+            opts["dia_file"] = argv[i]
+        elif arg in ("-isysroot", "-F", "-index-store-path", "-x", "-arch", "-mcpu",
+                     "-mios-version-min", "-mmacosx-version-min", "-L", "-l"):
+            i += 1
+        elif arg.startswith("-"):
+            pass
+        else:
+            opts["inputs"].append(arg)
+        i += 1
+    return opts
+
+
+def do_compile(opts):
+    if not opts["inputs"]:
+        sys.stderr.write("metal: error: no input files\n")
+        sys.exit(1)
+    src_path = opts["inputs"][0]
+    out_path = opts["output"]
+    if not out_path:
+        out_path = os.path.splitext(os.path.basename(src_path))[0] + ".air"
+
+    deps = []
+    seen_once = set()
+    source = preprocess_includes(src_path, opts["include_dirs"], seen_once, deps)
+
+    payload = {
+        "version": LIB_VERSION,
+        "filename": os.path.basename(src_path),
+        "source": source,
+        "defines": opts["defines"],
+        "std": opts["std"],
+        "math_mode": opts["math_mode"],
+        "fp32_functions": opts["fp32_functions"],
+        "target": opts["target"],
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(AIR_MAGIC)
+        f.write(json.dumps(payload, sort_keys=True).encode("utf-8"))
+
+    write_depfile(opts["dep_file"], opts["dep_target"], deps)
+    if opts["dia_file"]:
+        os.makedirs(os.path.dirname(os.path.abspath(opts["dia_file"])), exist_ok=True)
+        with open(opts["dia_file"], "wb") as f:
+            f.write(EMPTY_DIA)
+
+
+def load_air_unit(path, include_dirs):
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(AIR_MAGIC):
+        return json.loads(raw[len(AIR_MAGIC):].decode("utf-8"))
+    if path.endswith(".metal"):
+        deps = []
+        source = preprocess_includes(path, include_dirs, set(), deps)
+        return {
+            "version": LIB_VERSION,
+            "filename": os.path.basename(path),
+            "source": source,
+            "defines": {},
+            "std": "",
+            "math_mode": "fast",
+            "fp32_functions": "fast",
+            "target": "",
+        }
+    sys.stderr.write(f"metal: error: unsupported input archive format: {path}\n")
+    sys.exit(1)
+
+
+def merge_sources(units):
+    if len(units) == 1:
+        return units[0]["source"]
+    header = []
+    saw_stdlib = False
+    saw_using = False
+    bodies = []
+    for unit in units:
+        lines = unit["source"].splitlines(keepends=True)
+        cleaned = []
+        for line in lines:
+            if METAL_STDLIB_RE.match(line):
+                saw_stdlib = True
+                cleaned.append("\n")
+            elif USING_METAL_RE.match(line):
+                saw_using = True
+                cleaned.append("\n")
+            else:
+                cleaned.append(line)
+        bodies.append("".join(cleaned))
+    if saw_stdlib:
+        header.append("#include <metal_stdlib>\n")
+    if saw_using:
+        header.append("using namespace metal;\n")
+    return "".join(header) + "\n".join(bodies)
+
+
+def do_link(opts):
+    if not opts["inputs"]:
+        sys.stderr.write("metal: error: no input files to link\n")
+        sys.exit(1)
+    out_path = opts["output"] or "default.metallib"
+    units = [load_air_unit(p, opts["include_dirs"]) for p in opts["inputs"]]
+
+    best_std = opts["std"]
+    merged_defines = dict(opts["defines"])
+    math_mode = opts["math_mode"]
+    for u in units:
+        if std_rank(u.get("std")) > std_rank(best_std):
+            best_std = u["std"]
+        for k, v in (u.get("defines") or {}).items():
+            merged_defines.setdefault(k, v)
+        if u.get("math_mode") == "safe":
+            math_mode = "safe"
+
+    meta = {
+        "std": best_std,
+        "math_mode": math_mode,
+        "fast_math": math_mode != "safe",
+        "defines": merged_defines,
+        "files": [u.get("filename", "") for u in units],
+    }
+    meta_bytes = json.dumps(meta, sort_keys=True).encode("utf-8")
+    source_bytes = merge_sources(units).encode("utf-8")
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(LIB_MAGIC)
+        f.write(struct.pack("<II", LIB_VERSION, len(meta_bytes)))
+        f.write(meta_bytes)
+        f.write(source_bytes)
+
+
+def main():
+    override = os.environ.get("OMARCHY_METAL_BIN")
+    if override:
+        os.execvp(override, [override] + sys.argv[1:])
+
+    opts = parse_args(sys.argv)
+    if opts["compile"] and not opts["is_metallib"]:
+        do_compile(opts)
+    else:
+        do_link(opts)
+
+
+if __name__ == "__main__":
+    main()

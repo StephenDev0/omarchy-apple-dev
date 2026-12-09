@@ -179,6 +179,8 @@ install_darwin_tools() {
   install -m755 "$REPO_DIR/tools/xcstringstool" "$REPO_DIR/tools/ibtool" "$bin/"
   install -m644 "$REPO_DIR/tools/nibarchive.py" "$REPO_DIR/tools/keyorder.py" "$bin/"
   install -m755 "$REPO_DIR/tools/momc" "$bin/momc"
+  install -m755 "$REPO_DIR/tools/metal" "$bin/metal"
+  ln -sfn metal "$bin/metallib"
   install -m644 "$REPO_DIR/tools/xcstrings_symbols.py" "$bin/xcstrings_symbols.py"
   # macOS builds (swiftbuild --triple arm64-apple-macosx) look in the MacOSX
   # platform's Developer/usr/bin instead.
@@ -192,6 +194,8 @@ install_darwin_tools() {
   install -m644 "$REPO_DIR/tools/ibmac.py" "$macbin/"
   install -m644 "$REPO_DIR/tools/nibarchive.py" "$REPO_DIR/tools/keyorder.py" "$macbin/"
   install -m755 "$REPO_DIR/tools/momc" "$macbin/momc"
+  install -m755 "$REPO_DIR/tools/metal" "$macbin/metal"
+  ln -sfn metal "$macbin/metallib"
   install -m644 "$REPO_DIR/tools/xcstrings_symbols.py" "$macbin/xcstrings_symbols.py"
   # tvOS, watchOS, visionOS and simulator builds (--triple arm64-apple-tvos, arm64_32-apple-watchos,
   # arm64-apple-xros, *-simulator) look in their own platform's Developer/usr/bin. The SDK has
@@ -205,8 +209,11 @@ install_darwin_tools() {
     install -m755 "$REPO_DIR/tools/xcstringstool" "$REPO_DIR/tools/ibtool" "$pbin/"
     install -m644 "$REPO_DIR/tools/nibarchive.py" "$REPO_DIR/tools/keyorder.py" "$pbin/"
     install -m755 "$REPO_DIR/tools/momc" "$pbin/momc"
+    install -m755 "$REPO_DIR/tools/metal" "$pbin/metal"
+    ln -sfn metal "$pbin/metallib"
     install -m644 "$REPO_DIR/tools/xcstrings_symbols.py" "$pbin/xcstrings_symbols.py"
   done
+  "$REPO_DIR/tools/metal-shim/build.sh" "$DARWIN_SDK_BUNDLE"
   python3 - "$DARWIN_SDK_BUNDLE" <<'PY'
 import json, os, plistlib, sys
 bundle = sys.argv[1]
